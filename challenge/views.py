@@ -3,9 +3,47 @@ from django.shortcuts import redirect, render
 from django.views.generic import View
 from django.views.decorators.csrf import csrf_exempt
 import subprocess
+import re
 from .utility import get_free_port
 from .models import Challenge, UserChallenge
 # Create your views here.
+
+# Whitelist of allowed Docker images (in production, this should be configurable)
+ALLOWED_DOCKER_IMAGES = [
+    'nginx:latest',
+    'apache:latest', 
+    'python:3.9',
+    'node:16',
+    'mysql:8.0',
+    'postgres:13',
+    'redis:6.2',
+    'ubuntu:20.04',
+    'alpine:latest'
+]
+
+def validate_docker_image(image_name):
+    """Validate docker image name against whitelist"""
+    if not image_name or not isinstance(image_name, str):
+        return False
+    # Remove any potential command injection attempts
+    if any(char in image_name for char in [';', '&', '|', '$', '`', '(', ')', '<', '>', '\n', '\r']):
+        return False
+    return image_name in ALLOWED_DOCKER_IMAGES
+
+def validate_port(port):
+    """Validate port number"""
+    if not isinstance(port, int):
+        return False
+    return 1 <= port <= 65535
+
+def validate_container_id(container_id):
+    """Validate Docker container ID format"""
+    if not container_id or not isinstance(container_id, str):
+        return False
+    # Docker container IDs are typically 64-character hexadecimal strings
+    # but can be shortened to 12 characters, allow both formats
+    pattern = r'^[a-f0-9]{12,64}$'
+    return bool(re.match(pattern, container_id))
 
 
 class DoItFast(View):
@@ -46,10 +84,35 @@ class DoItFast(View):
         if port == None:
             return JsonResponse({'message': 'failed', 'status': '500', 'endpoint': 'None'})
         
-        command = f"docker run -d -p {port}:{chal.docker_port} {chal.docker_image}"
-        process = subprocess.Popen(command.split(" "), stdout=subprocess.PIPE)
-        output, error = process.communicate()
-        container_id = output.decode('utf-8').strip()
+        # Validate docker image and port before using them
+        if not validate_docker_image(chal.docker_image):
+            return JsonResponse({'message': 'Invalid docker image', 'status': '400', 'endpoint': 'None'})
+        
+        if not validate_port(chal.docker_port):
+            return JsonResponse({'message': 'Invalid docker port', 'status': '400', 'endpoint': 'None'})
+        
+        # Use subprocess with list arguments to prevent command injection
+        docker_cmd = [
+            'docker', 'run', '-d', 
+            '-p', f'{port}:{chal.docker_port}', 
+            chal.docker_image
+        ]
+        
+        try:
+            process = subprocess.Popen(docker_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            output, error = process.communicate()
+            
+            if process.returncode != 0:
+                return JsonResponse({'message': 'Docker command failed', 'status': '500', 'endpoint': 'None'})
+                
+            container_id = output.decode('utf-8').strip()
+            
+            # Validate the returned container ID
+            if not validate_container_id(container_id):
+                return JsonResponse({'message': 'Invalid container ID returned', 'status': '500', 'endpoint': 'None'})
+                
+        except Exception as e:
+            return JsonResponse({'message': 'Failed to start container', 'status': '500', 'endpoint': 'None'})
         
         if user_chall_exists:
             # TODO : reuse the container instead of creaing the new one
@@ -75,11 +138,26 @@ class DoItFast(View):
         except Exception as e:
             return JsonResponse({'message': 'failed', 'status': '500'})
 
+        # Validate container ID before using it
+        if not validate_container_id(user_chal.container_id):
+            return JsonResponse({'message': 'Invalid container ID', 'status': '400'})
+        
         user_chal.is_live = False
         user_chal.save()
-        command = f"docker stop {user_chal.container_id}"
-        process = subprocess.Popen(command.split(" "), stdout=subprocess.PIPE)
-        output, error = process.communicate()
+        
+        # Use subprocess with list arguments to prevent command injection
+        docker_cmd = ['docker', 'stop', user_chal.container_id]
+        
+        try:
+            process = subprocess.Popen(docker_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            output, error = process.communicate()
+            
+            if process.returncode != 0:
+                return JsonResponse({'message': 'Failed to stop container', 'status': '500'})
+                
+        except Exception as e:
+            return JsonResponse({'message': 'Failed to stop container', 'status': '500'})
+            
         return JsonResponse({'message': 'success', 'status': '200'})
     
     def put(self, request, challange):
